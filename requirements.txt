@@ -1,0 +1,10 @@
+deepxde==1.13.2
+xarray
+netcdf4
+rasterio
+scipy
+torch
+numpy
+pandas
+scikit-learn  # For sklearn (MinMaxScaler, train_test_split)
+matplotlib
