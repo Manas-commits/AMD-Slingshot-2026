@@ -1,0 +1,695 @@
+
+# AQUAPINN - COMPLETE NOTEBOOK
+
+
+
+
+# CELL 1 — INSTALL & VERIFY
+
+!pip install deepxde==1.13.2 xarray netcdf4 rasterio scipy -q
+
+import os, glob, warnings
+warnings.filterwarnings('ignore')
+os.environ["DDE_BACKEND"] = "pytorch"
+
+import torch
+import numpy as np
+import pandas as pd
+
+print("GPU available:", torch.cuda.is_available())
+print("GPU name:", torch.cuda.get_device_name(0))
+print("PyTorch version:", torch.__version__)
+print("Setup complete.")
+
+if torch.cuda.is_available():
+    print("GPU name:", torch.cuda.get_device_name(0))
+else:
+    print("No GPU available, using CPU.")
+
+
+
+# CELL 2 — LOAD & INSPECT CGWB DATA
+
+import pandas as pd
+import numpy as np
+
+CGWB_PATH = '/kaggle/input/datasets/manaschandrakar/aquapinns-dataset/CGWB_filtered_wells_2000_2022.csv'
+
+df = pd.read_csv(CGWB_PATH)
+
+
+df.columns = df.columns.str.strip()
+df['State'] = df['State'].str.strip().str.lower()
+
+print("Total rows:", len(df))
+print("Columns:", df.columns.tolist())
+print("Unique states sample:", df['State'].unique()[:10])
+
+tn = df[df['State'] == 'tamil nadu'].copy()
+
+
+if len(tn) < 10:
+    print("State filter gave few results, using bounding box fallback...")
+    tn = df[
+        (df['Latitude'] >= 8.0) & (df['Latitude'] <= 13.6) &
+        (df['Longitude'] >= 76.9) & (df['Longitude'] <= 80.4)
+    ].copy()
+
+tn = tn.dropna(subset=['Longitude', 'Latitude'])
+print(f"\nTamil Nadu wells found: {len(tn)}")
+print(tn[['Latitude', 'Longitude']].describe())
+
+if len(tn) == 0:
+    raise ValueError("No Tamil Nadu data found. Check CSV path or filters.")
+
+# CELL 3 — RESHAPING CGWB TO LONG FORMAT & BUILD TRAINING DATA
+
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.model_selection import train_test_split
+
+CGWB_PATH = '/kaggle/input/datasets/manaschandrakar/aquapinns-dataset/CGWB_filtered_wells_2000_2022.csv'
+df = pd.read_csv(CGWB_PATH)
+df.columns = df.columns.str.strip()
+df['State'] = df['State'].str.strip().str.lower()
+
+tn = df[df['State'] == 'tamil nadu'].copy()
+if len(tn) < 10:
+    tn = df[
+        (df['Latitude'] >= 8.0) & (df['Latitude'] <= 13.6) &
+        (df['Longitude'] >= 76.9) & (df['Longitude'] <= 80.4)
+    ].copy()
+tn = tn.dropna(subset=['Longitude', 'Latitude'])
+
+
+date_cols = [c for c in tn.columns if '-' in str(c) and len(str(c)) <= 7]
+print(f"Date columns found: {len(date_cols)}")
+print("Sample date columns:", date_cols[:5])
+if not date_cols:
+    raise ValueError("No date columns found in CSV. Check column formats.")
+
+
+tn_long = tn.melt(
+    id_vars=['Longitude', 'Latitude'],
+    value_vars=date_cols,
+    var_name='Date',
+    value_name='GWL'
+).dropna(subset=['GWL'])
+
+
+tn_long = tn_long[(tn_long['GWL'] >= 0) & (tn_long['GWL'] <= 200)]
+
+
+def parse_year(d):
+    try:
+        parts = str(d).split('-')
+        yr_str = parts[1]
+        yr = int(yr_str)
+        if yr < 100:
+            return yr + 2000 if yr <= 30 else yr + 1900
+        else:
+            return yr  # For full years like 2000
+    except:
+        return None
+
+tn_long['Year'] = tn_long['Date'].apply(parse_year)
+tn_long = tn_long.dropna(subset=['Year'])
+tn_long['Year'] = tn_long['Year'].astype(int)
+
+
+month_map = {'jan':1,'feb':2,'mar':3,'apr':4,'may':5,'jun':6,
+             'jul':7,'aug':8,'sep':9,'oct':10,'nov':11,'dec':12}
+tn_long['Month'] = tn_long['Date'].str.split('-').str[0].str.lower().map(month_map).fillna(6)
+
+print(f"\nTotal training samples: {len(tn_long)}")
+print(f"Year range: {tn_long['Year'].min()} - {tn_long['Year'].max()}")
+print(f"GWL range: {tn_long['GWL'].min():.2f} - {tn_long['GWL'].max():.2f} m")
+print(tn_long.head())
+
+
+scaler_coords = MinMaxScaler()
+scaler_heads  = MinMaxScaler()
+
+
+coords_norm = scaler_coords.fit_transform(tn_long[['Longitude', 'Latitude']].values)
+
+
+t_raw = tn_long['Year'].values + (tn_long['Month'].values - 1) / 12.0
+t_norm = ((t_raw - 2000.0) / 22.917).reshape(-1, 1)
+t_norm = np.clip(t_norm, 0, 1)
+
+
+depth_col = np.full((len(tn_long), 1), 0.5)
+
+
+well_coords_4d = np.hstack([coords_norm, depth_col, t_norm]).astype(np.float32)
+
+
+heads_raw = tn_long['GWL'].values.reshape(-1, 1)
+measured_heads = scaler_heads.fit_transform(heads_raw).astype(np.float32)
+
+
+idx = np.arange(len(well_coords_4d))
+idx_train, idx_test = train_test_split(idx, test_size=0.2, random_state=42)
+
+train_coords = well_coords_4d[idx_train]
+train_heads  = measured_heads[idx_train]
+test_coords  = well_coords_4d[idx_test]
+test_heads   = measured_heads[idx_test]
+
+print(f"\nTraining samples : {len(train_coords)}")
+print(f"Test samples     : {len(test_coords)}")
+print("Preprocessing complete.")
+
+
+import pickle
+os.makedirs('/kaggle/working', exist_ok=True)
+with open('/kaggle/working/scalers.pkl', 'wb') as f:
+    pickle.dump({'coords': scaler_coords, 'heads': scaler_heads,
+                 't_min': 2000.0, 't_range': 22.917}, f)
+np.save('/kaggle/working/train_coords.npy', train_coords)
+np.save('/kaggle/working/train_heads.npy',  train_heads)
+np.save('/kaggle/working/test_coords.npy',  test_coords)
+np.save('/kaggle/working/test_heads.npy',   test_heads)
+print("Data saved to /kaggle/working/")
+
+
+
+# CELL 4 — LOAD & PROCESS SRTM DEM (ELEVATION / DEPTH PROXY)
+
+
+import numpy as np
+import glob
+import os
+
+SRTM_DIR = '/kaggle/input/datasets/manaschandrakar/nasa-srtmdata-updated/'
+hgt_files = sorted(glob.glob(SRTM_DIR + '*.hgt'))
+print(f"Found {len(hgt_files)} SRTM tiles")
+
+def read_hgt(filepath):
+    """
+    HGT files are raw 16-bit signed integer binary, big-endian.
+    SRTM3 = 1201x1201 samples per tile (3 arc-second resolution)
+    SRTMGL3S = 3601x3601 samples (1 arc-second) — check file size to confirm
+    """
+    size = os.path.getsize(filepath)
+    
+  
+
+    
+    if size == 2 * 1201 * 1201:
+        n = 1201   # SRTM3 — 3 arc-second
+    elif size == 2 * 3601 * 3601:
+        n = 3601   # SRTM1 — 1 arc-second
+    else:
+
+        n = int(np.sqrt(size / 2))
+        print(f"  Non-standard size {size} bytes, inferring n={n}")
+    
+    try:
+        data = np.fromfile(filepath, dtype='>i2').reshape(n, n).astype(np.float32)
+    
+    except ValueError:
+        print(f"Error reshaping {filepath} (size {size} bytes). Skipping.")
+    return np.full((1201, 1201), np.nan)  # Fallback to empty tile
+
+
+sample = read_hgt(hgt_files[0])
+print(f"Sample tile shape: {sample.shape}")
+print(f"Sample elevation range: {np.nanmin(sample):.1f} to {np.nanmax(sample):.1f} m")
+
+
+tiles = []
+for f in hgt_files:
+    arr = read_hgt(f)
+    tiles.append(arr)
+    print(f"  {os.path.basename(f)}: {arr.shape}, elev {np.nanmin(arr):.0f}-{np.nanmax(arr):.0f}m")
+
+# Simple mosaic — stack mean elevation across Tamil Nadu
+# For the PINN, we just need a representative depth proxy
+mean_elevation = np.nanmean([t for t in tiles])
+print(f"\nMean elevation across Tamil Nadu: {mean_elevation:.1f} m")
+
+
+np.save('/kaggle/working/dem_tiles.npy', np.array([t for t in tiles]))
+np.save('/kaggle/working/dem_mean_elevation.npy', np.array([mean_elevation]))
+print("DEM saved successfully — no rasterio needed.")
+
+# CELL 5 — LOAD GRACE & GLDAS (REGIONAL SIGNAL)
+
+import numpy as np
+import xarray as xr
+import glob
+import warnings
+warnings.filterwarnings('ignore')
+
+BASE = '/kaggle/input/datasets/manaschandrakar/aquapinns-dataset/'
+
+
+grace_path = BASE + 'GRCTellus.JPL.200204_202512.GLO.RL06.3M.MSCNv04CRI.nc'
+grace = xr.open_dataset(grace_path)
+print("GRACE variables:", list(grace.data_vars))
+print("GRACE dims:", dict(grace.dims))
+
+
+lat_name = 'lat' if 'lat' in grace.coords else 'latitude'
+lon_name = 'lon' if 'lon' in grace.coords else 'longitude'
+
+try:
+    grace_tn = grace.sel(
+        {lat_name: slice(8.0, 13.6), lon_name: slice(76.9, 80.4)}
+    )
+except KeyError:
+    raise KeyError(f"Coordinate names '{lat_name}' or '{lon_name}' not found in GRACE NC.")
+
+
+lwe_var = [v for v in grace.data_vars if 'lwe' in v.lower() or 'liquid' in v.lower()]
+lwe_var = lwe_var[0] if lwe_var else list(grace.data_vars)[0]
+print(f"Using GRACE variable: {lwe_var}")
+
+grace_mean = float(grace_tn[lwe_var].mean())
+print(f"GRACE TN mean storage anomaly: {grace_mean:.3f} cm")
+
+
+gldas_files = sorted(glob.glob(BASE + 'GLDAS_NOAH025_M.A*.nc4'))
+print(f"\nGLDAS files found: {len(gldas_files)}")
+
+
+gldas = xr.open_mfdataset(gldas_files, combine='by_coords', engine='netcdf4')
+print("GLDAS variables:", list(gldas.data_vars)[:8])
+
+
+g_lat = 'lat' if 'lat' in gldas.coords else 'latitude'
+g_lon = 'lon' if 'lon' in gldas.coords else 'longitude'
+try:
+    gldas_tn = gldas.sel(
+        {lat_name: slice(8.0, 13.6), lon_name: slice(76.9, 80.4)}
+    )
+except KeyError:
+    raise KeyError(f"Coordinate names '{lat_name}' or '{lon_name}' not found in GLDAS NC.")
+
+# Sum soil moisture layers (kg/m² -> cm by dividing by 10)
+sm_vars = [v for v in gldas.data_vars if 'SoilMoi' in v]
+print(f"Soil moisture variables: {sm_vars}")
+
+if len(sm_vars) >= 3:
+    sm_total = sum(gldas_tn[v] for v in sm_vars[:3]) / 10.0
+    sm_mean = float(sm_total.mean())
+    print(f"GLDAS TN mean soil moisture: {sm_mean:.3f} cm")
+    # Groundwater anomaly = GRACE total - soil moisture
+    gw_signal = grace_mean - sm_mean
+    print(f"Estimated GW anomaly signal: {gw_signal:.3f} cm")
+else:
+    print("Using GRACE signal directly (insufficient GLDAS SM vars)")
+    gw_signal = grace_mean
+
+np.save('/kaggle/working/gw_signal.npy', np.array([gw_signal]))
+print("\nGRACE + GLDAS processing complete.")
+
+
+
+# CELL 6 — BUILD & COMPILE THE PINN MODEL
+
+import os, warnings
+warnings.filterwarnings('ignore')
+os.environ["DDE_BACKEND"] = "pytorch"
+
+import numpy as np
+import torch
+import deepxde as dde
+
+# Load preprocessed training data
+train_coords = np.load('/kaggle/working/train_coords.npy')
+train_heads  = np.load('/kaggle/working/train_heads.npy')
+
+print(f"Training data loaded: {train_coords.shape}, {train_heads.shape}")
+print(f"Coord range check — min: {train_coords.min():.3f}, max: {train_coords.max():.3f}")
+print(f"Head range check  — min: {train_heads.min():.3f}, max: {train_heads.max():.3f}")
+
+# log10 scale for numerical stability
+# K = hydraulic conductivity (m/day), Ss = specific storage (1/m)
+log_K  = dde.Variable(-2.0)   # Initial guess: K = 0.01 m/day
+log_Ss = dde.Variable(-4.0)   # Initial guess: Ss = 0.0001 1/m
+
+# --- PDE: Darcy's Law residual ---
+def groundwater_pde(x, h):
+    # x[:, 0] = lon_norm, x[:, 1] = lat_norm,
+    # x[:, 2] = depth_norm, x[:, 3] = time_norm
+    K  = 10 ** log_K
+    Ss = 10 ** log_Ss
+
+    dh_t  = dde.grad.jacobian(h, x, j=3)        # ∂h/∂t
+    dh_xx = dde.grad.hessian(h, x, i=0, j=0)   # ∂²h/∂x²
+    dh_yy = dde.grad.hessian(h, x, i=1, j=1)   # ∂²h/∂y²
+    dh_zz = dde.grad.hessian(h, x, i=2, j=2)   # ∂²h/∂z²
+
+    laplacian = dh_xx + dh_yy + dh_zz
+    return K * laplacian - Ss * dh_t   # = 0 when physics satisfied
+
+
+geom       = dde.geometry.Cuboid([0, 0, 0], [1, 1, 1])
+timedomain = dde.geometry.TimeDomain(0, 1)
+geomtime   = dde.geometry.GeometryXTime(geom, timedomain)
+
+
+observe_h = dde.icbc.PointSetBC(train_coords, train_heads, component=0)
+
+
+data = dde.data.TimePDE(
+    geomtime,
+    groundwater_pde,
+    [observe_h],
+    num_domain=6000,
+    num_boundary=600,
+    num_initial=300,
+    anchors=train_coords,
+)
+
+# --- Network: 4 inputs -> 6 hidden layers of 128 -> 1 output ---
+net = dde.nn.FNN(
+    [4] + [128] * 6 + [1],
+    "tanh",           # Must be tanh — ReLU cannot compute 2nd derivatives
+    "Glorot uniform"
+)
+
+
+model = dde.Model(data, net)
+model.compile(
+    "adam",
+    lr=1e-3,
+    external_trainable_variables=[log_K, log_Ss],
+    loss_weights=[1.0, 10.0]
+    # weights: [L_data, L_PDE, L_BC, L_IC]
+    # L_PDE weight = 10 → physics enforced more strongly than data fitting
+)
+
+print("\nPINN model compiled successfully.")
+print(f"Network parameters: {sum(p.numel() for p in model.net.parameters()):,}")
+
+
+
+# CELL 7 — TRAIN THE PINN (PHASE 1: ADAM)
+
+import os, warnings
+warnings.filterwarnings('ignore')
+os.environ["DDE_BACKEND"] = "pytorch"
+
+import numpy as np
+import torch
+import deepxde as dde
+
+# --- Rebuild (self-contained cell) ---
+train_coords = np.load('/kaggle/working/train_coords.npy')
+train_heads  = np.load('/kaggle/working/train_heads.npy')
+
+log_K  = dde.Variable(-2.0)
+log_Ss = dde.Variable(-4.0)
+
+def groundwater_pde(x, h):
+    K  = 10 ** log_K
+    Ss = 10 ** log_Ss
+    dh_t  = dde.grad.jacobian(h, x, j=3)
+    dh_xx = dde.grad.hessian(h, x, i=0, j=0)
+    dh_yy = dde.grad.hessian(h, x, i=1, j=1)
+    dh_zz = dde.grad.hessian(h, x, i=2, j=2)
+    return K * (dh_xx + dh_yy + dh_zz) - Ss * dh_t
+
+geom       = dde.geometry.Cuboid([0, 0, 0], [1, 1, 1])
+timedomain = dde.geometry.TimeDomain(0, 1)
+geomtime   = dde.geometry.GeometryXTime(geom, timedomain)
+observe_h  = dde.icbc.PointSetBC(train_coords, train_heads, component=0)
+
+data = dde.data.TimePDE(
+    geomtime, groundwater_pde, [observe_h],
+    num_domain=6000, num_boundary=600, num_initial=300,
+    anchors=train_coords,
+)
+
+net = dde.nn.FNN([4] + [128] * 6 + [1], "tanh", "Glorot uniform")
+model = dde.Model(data, net)
+model.compile("adam", lr=1e-3,
+              external_trainable_variables=[log_K, log_Ss],
+              loss_weights=[1.0, 10.0])
+
+# --- Phase 1: Adam ---
+os.makedirs('/kaggle/working/checkpoints', exist_ok=True)
+
+print("Starting Phase 1: Adam (20,000 iterations)...")
+print("Watch for loss_data and loss_pde both decreasing.\n")
+
+losshistory, trainstate = model.train(
+    iterations=20000,
+    display_every=2000,
+    batch_size=1024,
+    model_save_path='/kaggle/working/checkpoints/aquapinn_adam'
+)
+
+print(f"\nPhase 1 complete.")
+print(f"Discovered K  = {10**log_K.detach().item():.5f} m/day")
+print(f"Discovered Ss = {10**log_Ss.detach().item():.2e} 1/m")
+
+# Save model state
+model.save('/kaggle/working/checkpoints/aquapinn_adam_final')
+
+
+import json
+params = {
+    'log_K':  log_K.detach().item(),
+    'log_Ss': log_Ss.detach().item(),
+    'K_mday': 10**log_K.detach().item(),
+    'Ss_perm': 10**log_Ss.detach().item()
+}
+with open('/kaggle/working/discovered_params.json', 'w') as f:
+    json.dump(params, f, indent=2)
+print("Checkpoint saved.")
+
+
+
+# CELL 8 — TRAIN THE PINN (PHASE 2: L-BFGS FINE-TUNING)
+
+import os, warnings, json
+warnings.filterwarnings('ignore')
+os.environ["DDE_BACKEND"] = "pytorch"
+
+import numpy as np
+import deepxde as dde
+
+# Rebuild (self-contained)
+train_coords = np.load('/kaggle/working/train_coords.npy')
+train_heads  = np.load('/kaggle/working/train_heads.npy')
+
+log_K  = dde.Variable(-2.0)
+log_Ss = dde.Variable(-4.0)
+
+def groundwater_pde(x, h):
+    K  = 10 ** log_K
+    Ss = 10 ** log_Ss
+    dh_t  = dde.grad.jacobian(h, x, j=3)
+    dh_xx = dde.grad.hessian(h, x, i=0, j=0)
+    dh_yy = dde.grad.hessian(h, x, i=1, j=1)
+    dh_zz = dde.grad.hessian(h, x, i=2, j=2)
+    return K * (dh_xx + dh_yy + dh_zz) - Ss * dh_t
+
+geom       = dde.geometry.Cuboid([0, 0, 0], [1, 1, 1])
+timedomain = dde.geometry.TimeDomain(0, 1)
+geomtime   = dde.geometry.GeometryXTime(geom, timedomain)
+observe_h  = dde.icbc.PointSetBC(train_coords, train_heads, component=0)
+
+data = dde.data.TimePDE(
+    geomtime, groundwater_pde, [observe_h],
+    num_domain=6000, num_boundary=600, num_initial=300,
+    anchors=train_coords,
+)
+
+net = dde.nn.FNN([4] + [128] * 6 + [1], "tanh", "Glorot uniform")
+model = dde.Model(data, net)
+
+# Adam checkpoint weights
+model.compile("adam", lr=1e-3,
+              external_trainable_variables=[log_K, log_Ss],
+              loss_weights=[1.0, 10.0])
+import torch
+ckpt = sorted(glob.glob('/kaggle/working/checkpoints/aquapinn_adam_final*.pt'))[-1]
+checkpoint = torch.load(ckpt)
+model.net.load_state_dict(checkpoint["model_state_dict"])
+print(f"Weights loaded from {ckpt}")
+
+
+# --- Phase 2: L-BFGS ---
+print("Starting Phase 2: L-BFGS fine-tuning...")
+model.compile("L-BFGS", external_trainable_variables=[log_K, log_Ss])
+losshistory2, trainstate2 = model.train(
+    display_every=200,
+    model_save_path='/kaggle/working/checkpoints/aquapinn_lbfgs'
+)
+
+
+
+K_final  = 10 ** log_K.detach().item()
+Ss_final = 10 ** log_Ss.detach().item()
+
+print(f"\n=== Final Discovered Aquifer Properties ===")
+print(f"Discovered K  = {10**log_K.detach().item():.5f} m/day")
+print(f"Discovered Ss = {10**log_Ss.detach().item():.2e} 1/m")
+print()
+print("Reference ranges for Tamil Nadu:")
+print("  Alluvial (coastal):   K = 5 - 50 m/day    <- you are near coast")
+print("  Weathered crystalline: K = 0.1 - 5 m/day  <- interior TN")
+print("  Fractured hard rock:   K = 0.01 - 1 m/day <- western ghats")
+
+model.save('/kaggle/working/checkpoints/aquapinn_final')
+params = {'log_K': log_K.detach().item(), 'log_Ss': log_Ss.detach().item(),
+          'K_mday': K_final, 'Ss_perm': Ss_final}
+with open('/kaggle/working/discovered_params_final.json', 'w') as f:
+    json.dump(params, f, indent=2)
+print("\nFinal model saved.")
+
+
+
+# CELL 9 — VALIDATION & PLOTS
+
+import os, warnings, pickle, json
+warnings.filterwarnings('ignore')
+os.environ["DDE_BACKEND"] = "pytorch"
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from sklearn.metrics import mean_squared_error
+import deepxde as dde
+
+
+train_coords = np.load('/kaggle/working/train_coords.npy')
+train_heads  = np.load('/kaggle/working/train_heads.npy')
+test_coords  = np.load('/kaggle/working/test_coords.npy')
+test_heads   = np.load('/kaggle/working/test_heads.npy')
+
+with open('/kaggle/working/scalers.pkl', 'rb') as f:
+    scalers = pickle.load(f)
+scaler_heads = scalers['heads']
+
+log_K  = dde.Variable(-2.0)
+log_Ss = dde.Variable(-4.0)
+
+def groundwater_pde(x, h):
+    K  = 10 ** log_K
+    Ss = 10 ** log_Ss
+    dh_t  = dde.grad.jacobian(h, x, j=3)
+    dh_xx = dde.grad.hessian(h, x, i=0, j=0)
+    dh_yy = dde.grad.hessian(h, x, i=1, j=1)
+    dh_zz = dde.grad.hessian(h, x, i=2, j=2)
+    return K * (dh_xx + dh_yy + dh_zz) - Ss * dh_t
+
+geom       = dde.geometry.Cuboid([0, 0, 0], [1, 1, 1])
+timedomain = dde.geometry.TimeDomain(0, 1)
+geomtime   = dde.geometry.GeometryXTime(geom, timedomain)
+observe_h  = dde.icbc.PointSetBC(train_coords, train_heads, component=0)
+data = dde.data.TimePDE(
+    geomtime, groundwater_pde, [observe_h],
+    num_domain=6000, num_boundary=600, num_initial=300,
+    anchors=train_coords,
+)
+net = dde.nn.FNN([4] + [128] * 6 + [1], "tanh", "Glorot uniform")
+model = dde.Model(data, net)
+from deepxde import backend  # Add this import at the top of CELL 9 if not already present
+
+model.compile("L-BFGS",
+              external_trainable_variables=[log_K, log_Ss],
+              loss_weights=[1.0, 10.0])
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+ckpt = sorted(glob.glob('/kaggle/working/checkpoints/aquapinn_final*.pt'))[-1]
+checkpoint = torch.load(ckpt, map_location=device)
+model.net.load_state_dict(checkpoint['model_state_dict'])
+adam_ckpts = glob.glob('/kaggle/working/checkpoints/aquapinn_adam_final*.pt')
+if not adam_ckpts:
+    raise FileNotFoundError("No Adam checkpoint found.")
+ckpt = sorted(adam_ckpts)[-1]
+
+with open('/kaggle/working/discovered_params_final.json') as f:
+    params = json.load(f)
+    log_K.assign(params['log_K'])
+    log_Ss.assign(params['log_Ss'])
+    
+K_final  = params['K_mday']
+Ss_final = params['Ss_perm']
+
+# --- Predict on test set ---
+pred_norm  = model.predict(test_coords)
+pred_m     = scaler_heads.inverse_transform(pred_norm)
+true_m     = scaler_heads.inverse_transform(test_heads)
+
+rmse = np.sqrt(mean_squared_error(true_m, pred_m))
+mae  = np.mean(np.abs(pred_m - true_m))
+r2   = 1 - np.sum((true_m - pred_m)**2) / np.sum((true_m - np.mean(true_m))**2)
+
+print(f"=== Validation Results ===")
+print(f"RMSE : {rmse:.3f} m  (target: < 0.5 m)")
+print(f"MAE  : {mae:.3f} m")
+print(f"R²   : {r2:.4f}  (target: > 0.85)")
+
+# --- 3-panel figure ---
+fig = plt.figure(figsize=(18, 6))
+gs  = gridspec.GridSpec(1, 3, figure=fig, wspace=0.35)
+
+# Plot 1: Predicted vs Actual
+ax1 = fig.add_subplot(gs[0])
+ax1.scatter(true_m, pred_m, alpha=0.4, s=15, c='steelblue', label='Test wells')
+mn, mx = min(true_m.min(), pred_m.min()), max(true_m.max(), pred_m.max())
+ax1.plot([mn, mx], [mn, mx], 'r--', lw=2, label='Perfect fit')
+ax1.set_xlabel('Actual GWL (m bgl)', fontsize=12)
+ax1.set_ylabel('Predicted GWL (m bgl)', fontsize=12)
+ax1.set_title(f'Predicted vs Actual\nRMSE={rmse:.3f}m  R²={r2:.3f}', fontsize=13)
+ax1.legend()
+ax1.grid(True, alpha=0.3)
+
+# Plot 2: Error distribution
+ax2 = fig.add_subplot(gs[1])
+errors = pred_m.flatten() - true_m.flatten()
+ax2.hist(errors, bins=50, color='steelblue', edgecolor='white', alpha=0.8)
+ax2.axvline(0, color='red', lw=2, linestyle='--')
+ax2.axvline(errors.mean(), color='orange', lw=2, linestyle='-', label=f'Mean={errors.mean():.2f}m')
+ax2.set_xlabel('Prediction Error (m)', fontsize=12)
+ax2.set_ylabel('Count', fontsize=12)
+ax2.set_title('Error Distribution', fontsize=13)
+ax2.legend()
+ax2.grid(True, alpha=0.3)
+
+# Plot 3: Spatial prediction map of Tamil Nadu
+ax3 = fig.add_subplot(gs[2])
+n_grid = 60
+lon_g = np.linspace(0, 1, n_grid)
+lat_g = np.linspace(0, 1, n_grid)
+LON, LAT = np.meshgrid(lon_g, lat_g)
+grid_pts = np.column_stack([
+    LON.ravel(), LAT.ravel(),
+    np.full(n_grid**2, 0.5),   # mid depth
+    np.full(n_grid**2, 1.0)    # t=1.0 → year 2022
+]).astype(np.float32)
+
+pred_grid  = model.predict(grid_pts)
+pred_grid_m = scaler_heads.inverse_transform(pred_grid).reshape(n_grid, n_grid)
+
+cs = ax3.contourf(LON, LAT, pred_grid_m, levels=20, cmap='RdYlGn_r')
+plt.colorbar(cs, ax=ax3, label='GWL (m bgl)')
+ax3.set_xlabel('Longitude (normalised)', fontsize=12)
+ax3.set_ylabel('Latitude (normalised)', fontsize=12)
+ax3.set_title('Tamil Nadu GW Level Map (2022)\nDeeper = darker red', fontsize=13)
+
+plt.suptitle(
+    f'AquaPINN Results  |  K={K_final:.4f} m/day  |  Ss={Ss_final:.2e} 1/m',
+    fontsize=14, fontweight='bold', y=1.02
+)
+plt.savefig('/kaggle/working/aquapinn_results.png', dpi=150, bbox_inches='tight')
+plt.show()
+print("Plot saved to /kaggle/working/aquapinn_results.png")
+
+
+print(f"\n=== AquaPINN Summary ===")
+print(f"Training wells  : {len(train_coords):,}")
+print(f"Test wells      : {len(test_coords):,}")
+print(f"RMSE            : {rmse:.3f} m  {'✓ TARGET MET' if rmse < 0.5 else '✗ needs more training'}")
+print(f"R²              : {r2:.4f}  {'✓ TARGET MET' if r2 > 0.85 else '✗ needs more training'}")
+print(f"Discovered K  = {10**log_K.detach().item():.5f} m/day")
+print(f"Discovered Ss = {10**log_Ss.detach().item():.2e} 1/m")
